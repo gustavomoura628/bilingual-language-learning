@@ -9,6 +9,7 @@ dependencies = [
     "wordfreq[cjk]>=3.0",
     "pykakasi>=2.2",
     "simplemma>=1.0",
+    "ortools>=9.0",
 ]
 
 [project.optional-dependencies]

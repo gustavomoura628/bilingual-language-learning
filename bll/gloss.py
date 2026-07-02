@@ -203,7 +203,7 @@ def run_ollama(prompt, model, url="http://localhost:11434", timeout=120,
 OLLAMA_CHUNK = 10  # small batches: local models lazy-null on long tails
 
 
-def gloss_and_align(entries, model=None, backend="claude",
+def gloss_and_align(entries, model=None, backend="ollama",
                     ollama_url="http://localhost:11434", think=False):
     """Returns dict lemma -> {gloss, reading, matches: {id: en_word|None}}.
 

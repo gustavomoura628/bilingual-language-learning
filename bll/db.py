@@ -1,4 +1,5 @@
 """SQLite word database."""
+import hashlib
 import os
 import re
 import sqlite3
@@ -41,7 +42,12 @@ CREATE TABLE IF NOT EXISTS episodes (
     replacements INTEGER NOT NULL DEFAULT 0,
     tokens INTEGER NOT NULL DEFAULT 0,  -- JA tokens this file adds to the clock
     show TEXT,                          -- series this episode belongs to
-    episode_no TEXT                     -- episode number within the show (text: "12.5", "OVA")
+    episode_no TEXT,                    -- episode number within the show (text: "12.5", "OVA")
+    uid TEXT,                           -- stable cross-DB identity (NOT the row id):
+                                        -- hash(show|episode_no|name). Lets `bll merge`
+                                        -- dedup already-imported episodes idempotently.
+    campaign TEXT                       -- provenance: which campaign this episode came
+                                        -- from (e.g. 'personal', 'shared'). NULL = local.
 );
 CREATE TABLE IF NOT EXISTS sightings (
     word_id INTEGER NOT NULL REFERENCES words(id),
@@ -85,11 +91,17 @@ def _migrate(conn):
     if "show" not in have:
         conn.execute("ALTER TABLE episodes ADD COLUMN show TEXT")
         conn.execute("ALTER TABLE episodes ADD COLUMN episode_no TEXT")
+    if "uid" not in have:
+        conn.execute("ALTER TABLE episodes ADD COLUMN uid TEXT")
+        conn.execute("ALTER TABLE episodes ADD COLUMN campaign TEXT")
     # Backfill on a data-condition (idempotent): also recovers a DB whose columns
     # exist but were never populated. Cheap no-op once everything is stamped.
     if conn.execute("SELECT 1 FROM episodes WHERE episode_no IS NULL "
                     "LIMIT 1").fetchone():
         _backfill_episode_meta(conn)
+    if conn.execute("SELECT 1 FROM episodes WHERE uid IS NULL "
+                    "LIMIT 1").fetchone():
+        _backfill_uid(conn)
     if conn.execute("SELECT 1 FROM words WHERE learned_at IS NULL "
                     "AND exposures>=10 LIMIT 1").fetchone():
         _backfill_learned(conn)
@@ -104,6 +116,35 @@ def _backfill_episode_meta(conn):
         if m:
             conn.execute("UPDATE episodes SET episode_no=? WHERE id=?",
                          (m.group(1), ep["id"]))
+
+
+def content_uid(text):
+    """Stable episode identity derived from its actual subtitle CONTENT (the EN
+    text). Robust where label-based identity is not: different seasons reuse the
+    same episode numbers / filenames (a show's Season 1 e01 vs its Season 2 e01)
+    and would otherwise collide, breaking `bll merge` (it would dedup distinct
+    episodes).
+    Same content -> same uid across re-processing; different content -> different
+    uid, regardless of how the file is named or numbered."""
+    norm = re.sub(r"\s+", " ", text or "").strip()
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def episode_uid(show, episode_no, name):
+    """Fallback label-based identity, used only when no subtitle content is
+    available to hash (prefer content_uid). Independent of the row id (which is
+    DB-local and gets reassigned on merge)."""
+    raw = f"{show or ''}|{episode_no or ''}|{name or ''}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _backfill_uid(conn):
+    """Stamp a uid on every episode that predates the column."""
+    for ep in conn.execute(
+            "SELECT id, name, show, episode_no FROM episodes WHERE uid IS NULL"):
+        conn.execute(
+            "UPDATE episodes SET uid=? WHERE id=?",
+            (episode_uid(ep["show"], ep["episode_no"], ep["name"]), ep["id"]))
 
 
 def _backfill_learned(conn, threshold=10):
@@ -172,12 +213,15 @@ def all_words(conn):
 
 
 def add_episode(conn, name, new_words, replacements, tokens=0,
-                show=None, episode_no=None):
+                show=None, episode_no=None, campaign=None, uid=None):
+    # Prefer a content-derived uid (passed by the caller, which has the EN
+    # subtitle text); fall back to the label-based identity only if absent.
+    uid = uid or episode_uid(show, episode_no, name)
     cur = conn.execute(
         "INSERT INTO episodes (name, processed_at, new_words, replacements, "
-        "tokens, show, episode_no) VALUES (?,?,?,?,?,?,?)",
+        "tokens, show, episode_no, uid, campaign) VALUES (?,?,?,?,?,?,?,?,?)",
         (name, datetime.now().isoformat(timespec="seconds"), new_words,
-         replacements, tokens, show, episode_no),
+         replacements, tokens, show, episode_no, uid, campaign),
     )
     return cur.lastrowid
 
@@ -271,3 +315,181 @@ def set_note(conn, lemma, note):
     for a word. Returns rowcount (0 = lemma not in DB)."""
     cur = conn.execute("UPDATE words SET note=? WHERE lemma=?", (note, lemma))
     return cur.rowcount
+
+
+def reset_progress(conn, lemma):
+    """Zero a word's learning progress: exposures -> 0 and clear the
+    consolidation stamps, so when it is re-selected it re-enters as genuinely
+    new and must re-earn its threshold (the reading/notes return). The
+    `sightings` history is intentionally left intact -- it is the immutable
+    record of past injections; `exposures` is the resettable progress counter,
+    so the two legitimately diverge after a reset. Returns rowcount."""
+    cur = conn.execute(
+        "UPDATE words SET exposures=0, learned_at=NULL, learned_at_episode=NULL "
+        "WHERE lemma=?", (lemma,))
+    return cur.rowcount
+
+
+def merge_db(dst_conn, src_path, campaign=None):
+    """Merge another campaign's vocabulary into `dst_conn` (one-way: src is
+    read-only). Incremental and idempotent across repeated merges of the same
+    two campaigns (e.g. import a show's Season 1 now, Season 2 later).
+
+    Model -- sightings are keyed by a stable episode `uid`, so each episode is
+    ingested exactly once, ever:
+      * episodes: import only those whose uid isn't already present.
+      * exposures: ADD the replacements of the newly-imported episodes only
+        (never recompute -- the canon's `exposures` is an authoritative counter
+        that legitimately diverges from sum(sightings) after re-processing).
+      * recency: shift every pre-existing word's last_seen_pos by the imported
+        token block (preserves each word's exact forgetting gap -- no jolt),
+        then place words injected in the new block by MAX(pos, block position),
+        so freshly-seen words read recent and block-start words read stale.
+      * variants: max per (lemma, en_word) -- idempotent tier-matcher evidence.
+      * align_cache: INSERT OR IGNORE -- content-addressed, naturally idempotent.
+
+    Does NOT commit; the caller commits (or rolls back for a dry run). Returns a
+    stats dict.
+    """
+    import shutil
+    import tempfile
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp.close()
+    shutil.copy2(src_path, tmp.name)
+    src = connect(tmp.name)  # migrates the throwaway copy: uid/columns guaranteed
+    try:
+        m_old = clock(dst_conn)
+        existing_uids = {r["uid"] for r in
+                         dst_conn.execute("SELECT uid FROM episodes")}
+        # Snapshot target words BEFORE we insert any -- these are the ones whose
+        # recency must be shifted to stay jolt-free.
+        dst_words = {r["lemma"]: r for r in
+                     dst_conn.execute("SELECT * FROM words")}
+        pre_existing_wids = {r["id"] for r in dst_words.values()}
+
+        # --- 1. import new episodes (dedup by uid, real watch order) ----------
+        ep_id_map = {}        # src episode id -> new dst episode id
+        imported = []         # src episode rows actually imported (in order)
+        skipped = 0
+        block_tokens = 0
+        for ep in src.execute(
+                "SELECT * FROM episodes ORDER BY processed_at, id"):
+            if ep["uid"] in existing_uids:
+                skipped += 1
+                continue
+            new_id = dst_conn.execute(
+                "INSERT INTO episodes (name, processed_at, new_words, "
+                "replacements, tokens, show, episode_no, uid, campaign) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (ep["name"], ep["processed_at"], ep["new_words"],
+                 ep["replacements"], ep["tokens"], ep["show"], ep["episode_no"],
+                 ep["uid"], campaign or ep["campaign"])).lastrowid
+            ep_id_map[ep["id"]] = new_id
+            imported.append(ep)
+            existing_uids.add(ep["uid"])
+            block_tokens += ep["tokens"] or 0
+
+        # --- 2. ensure every source word exists in the target ----------------
+        word_id_map = {}      # src word id -> dst word id (via lemma)
+        new_words = 0
+        for sw in src.execute("SELECT * FROM words"):
+            row = dst_words.get(sw["lemma"])
+            if row:
+                wid = row["id"]
+                # fill only fields the target is missing; never clobber its own.
+                dst_conn.execute(
+                    "UPDATE words SET reading=COALESCE(reading,?), "
+                    "romaji=COALESCE(romaji,?), gloss=COALESCE(gloss,?), "
+                    "pos=COALESCE(pos,?) WHERE id=?",
+                    (sw["reading"], sw["romaji"], sw["gloss"], sw["pos"], wid))
+            else:
+                wid = dst_conn.execute(
+                    "INSERT INTO words (lemma, reading, romaji, gloss, note, "
+                    "pos, status, exposures, last_seen_pos, first_seen, "
+                    "learned_at, learned_at_episode, added_at) "
+                    "VALUES (?,?,?,?,?,?,?,0,0,?,?,?,?)",
+                    (sw["lemma"], sw["reading"], sw["romaji"], sw["gloss"],
+                     sw["note"], sw["pos"], sw["status"], sw["first_seen"],
+                     sw["learned_at"], sw["learned_at_episode"],
+                     sw["added_at"])).lastrowid
+                new_words += 1
+            word_id_map[sw["id"]] = wid
+
+        # --- 3. sightings for the imported episodes; accumulate exposure delta
+        exp_delta = {}        # dst wid -> replacements added this merge
+        for ep in imported:
+            new_ep_id = ep_id_map[ep["id"]]
+            for s in src.execute(
+                    "SELECT * FROM sightings WHERE episode_id=?", (ep["id"],)):
+                wid = word_id_map.get(s["word_id"])
+                if wid is None:
+                    continue
+                dst_conn.execute(
+                    "INSERT INTO sightings (word_id, episode_id, occurrences, "
+                    "replacements) VALUES (?,?,?,?) "
+                    "ON CONFLICT(word_id, episode_id) DO UPDATE SET "
+                    "occurrences=excluded.occurrences, "
+                    "replacements=excluded.replacements",
+                    (wid, new_ep_id, s["occurrences"], s["replacements"]))
+                exp_delta[wid] = exp_delta.get(wid, 0) + (s["replacements"] or 0)
+        for wid, d in exp_delta.items():
+            dst_conn.execute(
+                "UPDATE words SET exposures = exposures + ? WHERE id=?", (d, wid))
+
+        # --- 4. variants (max-merge) + align_cache (insert-or-ignore) --------
+        for v in src.execute("SELECT * FROM variants"):
+            wid = word_id_map.get(v["word_id"])
+            if wid is None:
+                continue
+            dst_conn.execute(
+                "INSERT INTO variants (word_id, en_word, count) VALUES (?,?,?) "
+                "ON CONFLICT(word_id, en_word) DO UPDATE SET "
+                "count=MAX(count, excluded.count)",
+                (wid, v["en_word"], v["count"]))
+        cache_added = 0
+        for c in src.execute("SELECT * FROM align_cache"):
+            cur = dst_conn.execute(
+                "INSERT OR IGNORE INTO align_cache (ja_line, en_text, lemma, "
+                "en_word) VALUES (?,?,?,?)",
+                (c["ja_line"], c["en_text"], c["lemma"], c["en_word"]))
+            cache_added += cur.rowcount
+
+        # --- 5. recency: shift pre-existing words, then place block words ----
+        if block_tokens and pre_existing_wids:
+            dst_conn.execute(
+                "UPDATE words SET last_seen_pos = last_seen_pos + ? "
+                "WHERE id IN (%s)" % ",".join("?" * len(pre_existing_wids)),
+                (block_tokens, *pre_existing_wids))
+        running = m_old
+        for ep in imported:  # processed_at order -> running clock within block
+            running += ep["tokens"] or 0
+            new_ep_id = ep_id_map[ep["id"]]
+            for s in dst_conn.execute(
+                    "SELECT word_id FROM sightings "
+                    "WHERE episode_id=? AND replacements>0", (new_ep_id,)):
+                dst_conn.execute(
+                    "UPDATE words SET last_seen_pos = MAX(last_seen_pos, ?) "
+                    "WHERE id=?", (running, s["word_id"]))
+
+        shared = []
+        for lemma, row in dst_words.items():
+            wid = row["id"]
+            if wid in exp_delta:
+                shared.append((lemma, row["exposures"],
+                               row["exposures"] + exp_delta[wid]))
+        return {
+            "episodes_imported": len(imported),
+            "episodes_skipped": skipped,
+            "block_tokens": block_tokens,
+            "words_new": new_words,
+            "words_touched": len(shared),
+            "exposures_added": sum(exp_delta.values()),
+            "cache_added": cache_added,
+            "clock_before": m_old,
+            "clock_after": m_old + block_tokens,
+            "shared": sorted(shared, key=lambda t: t[2] - t[1], reverse=True),
+        }
+    finally:
+        src.close()
+        os.remove(tmp.name)

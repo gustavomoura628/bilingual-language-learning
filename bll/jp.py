@@ -197,7 +197,7 @@ def analyze(lines, jm=None, keep=None):
 
 def select_new(words, exclude, n, min_count=2, min_zipf=3.0, allowed_pos=None,
                future=None, future_traj=None, load_threshold=10,
-               consolidation=12, durable_zipf=4.5, count_field="count"):
+               consolidation=12, count_field="count"):
     """Pick the n most useful new words.
 
     Usefulness = frequent in this episode (seen again immediately)
@@ -207,12 +207,10 @@ def select_new(words, exclude, n, min_count=2, min_zipf=3.0, allowed_pos=None,
     (empirically): nouns and adjectives only; JA verbs/adverbs sit awkwardly
     in English frames.
 
-    Runway: when `future` (rest-of-season occurrence counts) is known,
-    skip "doomed" words - too few total occurrences to ever consolidate
-    (count + future < consolidation) AND not general enough to recur in
-    other shows (zipf < durable_zipf). A high-zipf word is kept even with
-    little season runway because other shows will reinforce it for free
-    (the general-vs-domain split); a domain word with no runway is dropped.
+    Runway: when `future` (rest-of-season counts) is known, skip "doomed"
+    words that cannot reach the consolidation threshold within the known
+    runway. Such a word would only ever half-learn, then squat a learning slot
+    every time it reappears without graduating - so it must not be introduced.
     """
     # Score on the injectable count (occurrences that will actually inject)
     # when available - `count_field` selects "inj" vs raw "count".
@@ -241,19 +239,19 @@ def select_new(words, exclude, n, min_count=2, min_zipf=3.0, allowed_pos=None,
         return 999  # won't consolidate within the known season
 
     def doomed(w):
-        """No-orphan rule: only introduce a word that will either
-        (a) consolidate before the season ends, OR (b) carry over to other
-        shows (general enough, zipf >= durable_zipf, so the next show keeps
-        reinforcing it). Skip a word that does neither - a domain-specific
-        straggler introduced too late would be half-learned then orphaned on
-        a show switch. With injection-aware trajectories, "won't consolidate
-        in-season" = time_to_consolidate == 999."""
+        """No-orphan rule: only introduce a word that will consolidate within
+        the known runway. A word that won't reach the threshold before the
+        lookahead ends would half-learn and then squat a learning slot every
+        time it reappears without ever graduating. (Generality used to buy an
+        exemption - the theory being a later show would finish a common word
+        for free - but that let common-yet-hard-to-inject words like the
+        reflexive 自分 hold a slot indefinitely, so the exemption is gone:
+        only in-runway consolidation earns a slot.) "Won't consolidate" =
+        time_to_consolidate == 999."""
         if not have_lookahead:
             return False  # no lookahead -> can't tell, keep
-        if w["zipf"] >= durable_zipf:
-            return False  # general -> carries over, never orphaned
         if future_traj is not None:
-            return time_to_consolidate(w) >= 999  # domain + won't finish
+            return time_to_consolidate(w) >= 999  # won't finish in the runway
         return cnt(w) + fut.get(w["lemma"], 0) < consolidation  # flat fallback
 
     cands = [

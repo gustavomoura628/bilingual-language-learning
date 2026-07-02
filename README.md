@@ -79,9 +79,37 @@ bll process episode.ja.srt episode.en.srt -o episode.bll.ass
 bll words
 bll stats
 
+# Release an orphan (a word stuck below threshold, squatting a load slot) from
+# active learning. Unlike `bll ignore` (a permanent blacklist), a dropped word
+# stays eligible for automatic re-selection when it next surfaces.
+bll drop 次 一緒
+
+# Merge another campaign's vocabulary into this DB (one-way; idempotent across
+# repeated re-merges of the same campaigns, so you can re-merge after each new
+# season and only the new episodes are absorbed). Source is read-only.
+bll merge /path/to/other.db --campaign shared   # --dry-run to preview
+
 # Re-create the four layers from a saved plan (no model needed)
 bll render episode.bll.plan.json -o episode.bll.ass
+
+# Install the rendered layers next to the video so the player auto-loads them
+bll install episode.bll.ass --video /path/to/episode.mkv
+# ...or install a whole season at once, matched to videos by episode number:
+bll install renders/*.ass --video-dir /path/to/season --layers adaptive,answers
+
+# Plan and render a whole season optimally (the oracle planner)
+bll season season_dir/ --video-dir /path/to/season
 ```
+
+`bll season` is the optimal whole-season mode. It first builds the **oracle** —
+the exact per-word, per-episode injection trajectory — by aligning every
+candidate across the full season, then solves the optimal word-introduction
+schedule (CP-SAT) on that trajectory and renders every episode from the warmed
+cache. Per-episode selection has to guess the future with a lookahead proxy and
+sometimes introduces words it can't finish; the oracle never does, consolidating
+markedly more words per season. It needs the **complete season** and the
+alignment pre-pass takes a while on a local model (`--backend claude` for a
+hosted run); `--no-oracle` falls back to the fast per-episode flow.
 
 Subtitles in `.srt`, `.ass`, `.ssa`, and `.vtt` are supported. The vocabulary
 database lives under `~/.local/share/bll/` by default; override it with the

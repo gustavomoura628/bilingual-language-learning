@@ -18,6 +18,14 @@ def plaintext(event):
     return event.plaintext.replace("\n", " ").strip()
 
 
+def en_content_text(en_subs):
+    """Concatenated dialogue text of an EN subtitle, used to derive an episode's
+    content-based uid. Must be computed identically here and in any backfill so
+    the same EN file always hashes to the same uid."""
+    return "\n".join(plaintext(ev) for ev in en_subs
+                     if not getattr(ev, "is_comment", False))
+
+
 def overlapping(en_events, start, end, slack=1200):
     """Indexes of English events overlapping [start, end] ms.
 
@@ -192,6 +200,85 @@ def render_plan(en_path, plan, out, threshold, decay=None, romaji=False,
     return paths
 
 
+# [Script Info] keys that carry presentation geometry the rendered movie subs
+# may be missing (the movies were processed from a dialogue-only .srt, which has
+# no PlayResX/Y -> absolute \pos in signs would mis-scale without these).
+_INFO_KEYS = ("PlayResX", "PlayResY", "WrapStyle", "ScaledBorderAndShadow",
+              "YCbCr Matrix")
+
+# An event belongs to bll (already in the render, do NOT overlay) iff its style
+# normalizes to exactly "default" -- the plain dialogue style bll injects into.
+# EVERYTHING else is overlaid from the original: not just signs/songs/ED, but
+# also styled-dialogue variants (Default-Flashback/Italics/Top) that a
+# dialogue-only `.srt` input silently drops -- those are real spoken lines the
+# render would otherwise be missing (e.g. the Frozen Bonds 1:06 flashback). They
+# come back as the original styled English (un-injected); plain-Default cues,
+# where injections live, are left to the render and never duplicated.
+def _is_dialogue_style(style):
+    return re.sub(r"[\s-]+", "", style or "").lower() == "default"
+
+
+def overlay_presentation(rendered_path, reference_path):
+    """Restore the original non-dialogue presentation (signs, songs, animated
+    ED, episode title) onto an already-rendered bll subtitle.
+
+    bll renders by swapping words into dialogue cues; when it was fed a
+    dialogue-only file (the movies), the signs/songs/ED never made it in. This
+    pastes them back from the full original `.ass` reference without
+    re-processing (no re-align, no DB double-count, no cue-index rebuild).
+
+    Idempotent: prior overlay events (name="bll-overlay") are dropped first, so
+    re-running is a no-op on the count. Returns the number of events overlaid.
+    """
+    subs = pysubs2.load(rendered_path)
+    ref = pysubs2.load(reference_path)
+
+    # idempotency: strip any previous overlay before re-adding
+    subs.events = [e for e in subs.events if e.name != "bll-overlay"]
+
+    overlaid = [e for e in ref.events if not _is_dialogue_style(e.style)]
+    for e in overlaid:
+        ne = e.copy()
+        ne.name = "bll-overlay"
+        subs.events.append(ne)
+
+    # Adopt the reference's styles (it wins on conflict). CRITICAL: the rendered
+    # file's dialogue styles were authored against its own (often absent ->
+    # tiny-canvas) resolution; once we import the reference's PlayResX/Y below,
+    # those styles must come from the SAME coordinate system or the dialogue
+    # renders microscopic (e.g. Arial 20 sized for 384x288 vs Cronos Pro 81 for
+    # 1920x1080). The reference defines every style our events use (Default*),
+    # consistently with its resolution, so overwriting is both safe and correct.
+    for name, st in ref.styles.items():
+        subs.styles[name] = st
+
+    # merge presentation geometry from [Script Info] when absent (critical:
+    # PlayResX/Y for sign positioning)
+    for k in _INFO_KEYS:
+        if k not in subs.info and k in ref.info:
+            subs.info[k] = ref.info[k]
+
+    # force .ass (srt can't hold styles/positions)
+    subs.save(rendered_path, format_="ass")
+    return len(overlaid)
+
+
+def cmd_overlay(args):
+    """Overlay original signs/songs/ED onto all 4 rendered layers of a render."""
+    paths = layer_paths(args.render)
+    n = 0
+    for layer, path in paths.items():
+        if not os.path.exists(path):
+            continue
+        c = overlay_presentation(path, args.reference)
+        print(f"  {layer:<8} +{c} events -> {path}")
+        n += 1
+    if not n:
+        print(f"no layers found for {args.render}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def parse_show_episode(path):
     """Best-effort (show, episode_no) from a subtitle filename. Strips release
     tags ([Group Name], (1080p)...), finds the episode marker, and takes the
@@ -235,13 +322,18 @@ def default_note(lemma, kana, romaji, gloss, use_romaji=True):
     return f"{lemma} = {gloss}"  # kana-only word (no distinct reading to show)
 
 
-def resolve_notes(conn, lemmas, file_notes=None, use_romaji=True):
+def resolve_notes(conn, lemmas, file_notes=None, use_romaji=True, fresh=None):
     """Build the lemma->note map used by the renderer. Precedence, low to high:
       1. auto-generated default ("kanji (reading) = gloss") for every word with
          a gloss; reading is romaji or kana per `use_romaji` (matches config)
       2. the per-word operator override (words.note column), edited in the UI/CLI
       3. an explicit --notes file (bulk import / one-off override)
-    `lemmas` limits the map to the words actually in the plan."""
+    `lemmas` limits the map to the words actually in the plan.
+
+    `fresh` (optional) is {lemma: (reading, romaji, gloss)} for words not yet in
+    the DB -- the NEW words selected this episode, which aren't persisted until
+    after rendering. Without it a brand-new word (the one that most needs a note)
+    would silently get none, since the DB query can't see it yet."""
     want = set(lemmas)
     notes = {}
     for r in conn.execute("SELECT lemma, reading, romaji, gloss, note FROM words"):
@@ -251,6 +343,12 @@ def resolve_notes(conn, lemmas, file_notes=None, use_romaji=True):
                                       r["gloss"], use_romaji)
         if n:
             notes[r["lemma"]] = n
+    # New words not in the DB yet: note them from their freshly-aligned data.
+    for lemma in (want - set(notes)):
+        reading, romaji, gloss = (fresh or {}).get(lemma, (None, None, None))
+        n = default_note(lemma, reading, romaji, gloss, use_romaji)
+        if n:
+            notes[lemma] = n
     if file_notes:
         notes.update({k: v for k, v in file_notes.items() if k in want})
     return notes
@@ -351,6 +449,17 @@ def cmd_process(args):
     ja_subs = pysubs2.load(args.ja_sub)
     en_subs = pysubs2.load(args.en_sub)
     episode = os.path.basename(args.ja_sub)
+
+    # Soft guard: a dialogue-only EN input (a .srt, or an .ass with a single
+    # Default-ish style) carries no signs/songs/ED, so the render will silently
+    # drop them. Warn, don't fail -- recover later with `bll overlay`.
+    en_styles = {s for s in (getattr(en_subs, "styles", None) or {})}
+    if (args.en_sub.lower().endswith((".srt", ".vtt"))
+            or all(re.sub(r"[\s-]+", "", s).lower().startswith("default")
+                   for s in en_styles)):
+        print("warning: EN input looks dialogue-only (no sign/song/ED styles); "
+              "signs/songs will be missing. Feed the full original .ass, or "
+              "restore them afterward with `bll overlay`.", file=sys.stderr)
 
     # JMdict canonical-pair dictionary (conjunction filter; --no-dict to
     # skip). Merged view: common subset + full-dict compounds.
@@ -457,13 +566,23 @@ def cmd_process(args):
     # new_budget caps how many are actually kept.
     pool = new_budget if args.dry_run else max(new_budget * 2, new_budget + 2)
     allowed_pos = {jp.POS_MAP[p.strip()] for p in args.include_pos.split(",")}
-    new = jp.select_new(
-        words, exclude=known | learning, n=pool,
-        min_count=args.min_count, min_zipf=args.min_zipf,
-        allowed_pos=allowed_pos, future=future, future_traj=future_traj,
-        load_threshold=args.learning_threshold,
-        count_field=("count" if args.no_dict else "inj"),
-    ) if new_budget else []
+    # Season planner: force exactly the scheduled new words for this episode (the
+    # CP-SAT introduction schedule on the exact oracle), bypassing the proxy
+    # selector and its load gate -- the schedule already enforces max_active
+    # globally. Only words that actually occur this episode are forced in.
+    force_new = ({l.strip() for l in args.force_new.split(",") if l.strip()}
+                 if getattr(args, "force_new", None) is not None else None)
+    if force_new is not None:
+        new = [words[l] for l in force_new if l in words]
+        new_budget = len(new)
+    else:
+        new = jp.select_new(
+            words, exclude=known | learning, n=pool,
+            min_count=args.min_count, min_zipf=args.min_zipf,
+            allowed_pos=allowed_pos, future=future, future_traj=future_traj,
+            load_threshold=args.learning_threshold,
+            count_field=("count" if args.no_dict else "inj"),
+        ) if new_budget else []
     # New words must exist in the curated dictionary at all - a lemma JMdict
     # has never heard of is usually a tokenizer artifact (a fragment split off
     # a proper noun).
@@ -476,7 +595,7 @@ def cmd_process(args):
     # Surface ignored words the scheduler WOULD have picked this episode, so the
     # curator can reconsider (e.g. a character name suppressed too aggressively,
     # or one you want back). Re-runs selection with ignored words allowed in.
-    if jm is not None and new_budget:
+    if jm is not None and new_budget and force_new is None:
         ignored = {l for l, r in db_words.items() if r["status"] == "ignored"}
         known_only = {l for l, r in db_words.items() if r["status"] == "known"}
         if ignored:
@@ -496,7 +615,7 @@ def cmd_process(args):
     # Interactive pick: the learner chooses which candidates to learn
     # (interest predicts retention). Numbered list; empty input keeps the
     # automatic top-n.
-    if args.pick and new:
+    if args.pick and new and force_new is None:
         print("\nCandidates (pick numbers, empty = auto top "
               f"{new_budget}):")
         for i, w in enumerate(new, 1):
@@ -813,8 +932,14 @@ def cmd_process(args):
     # Auto-notes: every injected word gets a "romaji = gloss" hint mechanically,
     # overridable per-word (words.note) or via --notes. Baked into the plan so
     # `bll render` reproduces them with no DB.
+    # The new words selected this episode aren't in the DB until the bookkeeping
+    # below, so hand resolve_notes their in-memory reading + freshly-aligned gloss.
+    fresh = {w["lemma"]: (w.get("reading"), w.get("romaji"),
+                          aligned.get(w["lemma"], {}).get("gloss"))
+             for w in selected}
     notes = resolve_notes(conn, {inj["lemma"] for inj in plan},
-                          load_notes(args.notes), use_romaji=args.romaji)
+                          load_notes(args.notes), use_romaji=args.romaji,
+                          fresh=fresh)
     # Per-injection heteronym reading/note, anchored on the English each
     # occurrence was aligned to (角 -> つの over "horn", かど over "corner").
     # No-op for every non-heteronym injection.
@@ -845,13 +970,20 @@ def cmd_process(args):
     episode_no = getattr(args, "episode", None) or auto_ep
     ep_id = dbm.add_episode(conn, episode, len(persisted) - len(active),
                             total_repl, tokens=ep_tokens,
-                            show=show, episode_no=episode_no)
+                            show=show, episode_no=episode_no,
+                            uid=dbm.content_uid(en_content_text(en_subs)))
     clock_after = clock_before + ep_tokens  # position after this file
+    new_lemmas = {w["lemma"] for w in new}  # freshly (re-)selected this episode
     for w in persisted:
         lemma = w["lemma"]
         info = aligned.get(lemma, {})
         wid = dbm.upsert_word(conn, lemma, w["reading"], w["romaji"],
                               info.get("gloss"), w["pos"], episode)
+        # A re-selected word returns to active learning. No-op for genuinely
+        # new words (default 'learning'); the path that matters is reviving a
+        # previously `dropped` (dormant) word the selector/oracle resurfaced.
+        if lemma in new_lemmas:
+            dbm.set_status(conn, lemma, "learning")
         dbm.record_sighting(conn, wid, ep_id, w["count"], replaced.get(lemma, 0))
         for inj in plan:  # matched-variant history
             if inj["lemma"] == lemma:
@@ -925,6 +1057,193 @@ def cmd_render(args):
     return 0
 
 
+# ---------------------------------------------------------------- install
+
+VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".webm", ".m4v", ".mov")
+
+
+def cmd_install(args):
+    """Copy a render's subtitle layers next to the target video, named after the
+    video so the player auto-loads them (FOO.mkv -> FOO.ass, FOO.answers.ass...).
+
+    A render is identified by its adaptive-layer file; its sibling layers
+    (.plain/.kana/.answers) are discovered via layer_paths. With --video the
+    render installs next to that one file; with --video-dir each render is matched
+    to a video by episode number (reusing parse_show_episode), so a folder of
+    renders installs in one call."""
+    import shutil
+    if not args.video and not args.video_dir:
+        print("install: need --video <file> or --video-dir <dir>", file=sys.stderr)
+        return 2
+    want = ([s.strip() for s in args.layers.split(",")] if args.layers
+            else list(LAYERS))
+
+    # A render is identified by its ADAPTIVE-layer file; drop sibling layers a
+    # glob may have swept in (foo.plain/.kana/.answers.ass) - they install
+    # automatically as siblings of the adaptive file.
+    infixes = tuple(f".{lay}" for lay in LAYERS if lay != "adaptive")
+    renders = [r for r in args.renders
+               if not os.path.splitext(r)[0].endswith(infixes)]
+
+    def install_one(render, video):
+        sub_ext = os.path.splitext(render)[1]
+        src = layer_paths(render)
+        dst = layer_paths(os.path.splitext(video)[0] + sub_ext)
+        done = []
+        for layer in want:
+            if layer in src and os.path.exists(src[layer]):
+                if not args.dry_run:
+                    shutil.copy2(src[layer], dst[layer])
+                done.append(layer)
+                print(f"  {'(dry) ' if args.dry_run else ''}{layer:<8} -> {dst[layer]}")
+        if not done:
+            print(f"  no layers found for {render}")
+        return len(done)
+
+    if args.video:
+        return 0 if install_one(renders[0], args.video) else 1
+
+    # batch: match each render to a video in --video-dir by episode number
+    vids = {}
+    for f in sorted(os.listdir(args.video_dir)):
+        if f.lower().endswith(VIDEO_EXTS):
+            ep = parse_show_episode(f)[1]
+            if ep is not None:
+                vids.setdefault(int(ep), os.path.join(args.video_dir, f))
+    n = 0
+    for render in renders:
+        ep = parse_show_episode(render)[1]
+        video = vids.get(int(ep)) if ep is not None else None
+        if not video:
+            print(f"no video match for {render} (episode {ep})")
+            continue
+        print(f"{os.path.basename(render)} -> {os.path.basename(video)}")
+        n += install_one(render, video)
+    print(f"\nInstalled {n} layer file(s)" + (" (dry run)" if args.dry_run else ""))
+    return 0
+
+
+def _season_process_args(args, ja, en, out, force_new):
+    """Build a full `process` argument namespace for one season episode."""
+    import copy
+    pa = copy.copy(args)
+    pa.ja_sub, pa.en_sub, pa.output = ja, en, out
+    pa.force_new = force_new            # None -> normal greedy (--no-oracle)
+    pa.season_dir = None                # forced schedule: no lookahead needed
+    pa.pick = pa.dry_run = pa.think = False
+    pa.gloss_json = None
+    for k, v in (("new_words", None), ("show", None), ("episode", None)):
+        if not hasattr(pa, k):
+            setattr(pa, k, v)
+    return pa
+
+
+def cmd_season(args):
+    """Oracle-planned season render. Aligns every candidate across the whole
+    season (the oracle, warming the align cache), solves the optimal CP-SAT
+    introduction schedule on that exact trajectory, then renders each episode
+    cache-served. `--no-oracle` falls back to the per-episode greedy flow."""
+    import glob
+    from . import season as seasonm
+    season_dir = args.season_dir
+    def _epkey(p):
+        ep = parse_show_episode(p)[1]
+        try:
+            return (0, int(ep), "")          # numeric episode -> chronological
+        except (TypeError, ValueError):
+            return (1, 0, p)                 # unparseable -> stable, after numerics
+    jas = sorted(glob.glob(os.path.join(season_dir, "*.ja.*")), key=_epkey)
+    episodes = []
+    for ja in jas:
+        en = _en_counterpart(ja, args.en_dir or season_dir)
+        if en:
+            episodes.append((ja, en))
+        else:
+            print(f"  no EN counterpart for {os.path.basename(ja)}, skipping")
+    if not episodes:
+        print("season: no JA/EN episode pairs found in "
+              f"{season_dir}", file=sys.stderr)
+        return 2
+    n = len(episodes)
+
+    if not args.no_oracle:
+        print(
+            f"\n  ! Oracle season planner: aligns EVERY candidate word across all"
+            f" {n}\n    episodes first (the oracle), then solves the optimal"
+            f" introduction\n    schedule. Needs the COMPLETE season; the pre-pass"
+            f" is the slow part\n    (~hours on the local model; --backend claude"
+            f" is minutes). The render\n    afterwards is free (cache-served)."
+            f" Pass --no-oracle for the fast\n    per-episode greedy flow.\n",
+            file=sys.stderr)
+
+    if args.backend == "ollama" and not args.model:
+        args.model = os.environ.get("BLL_ALIGN_MODEL", "bll-align")
+    if not args.dry_run:
+        dbm.backup(args.db)
+    conn = dbm.connect(args.db)
+    jm = None if args.no_dict else jmdict.load_merged()
+
+    schedule = None
+    if not args.no_oracle:
+        thr = args.learning_threshold
+        dbw = dbm.all_words(conn)
+        allowed_pos = {jp.POS_MAP[p.strip()] for p in args.include_pos.split(",")}
+        carried_lemmas = {l for l, r in dbw.items()
+                          if r["status"] == "learning" and r["exposures"] < thr}
+        traj, meta, n = seasonm.build_oracle(
+            conn, episodes, jm, backend=args.backend, model=args.model,
+            ollama_url=args.ollama_url, allowed_pos=allowed_pos,
+            min_zipf=args.min_zipf, include=carried_lemmas, progress=print)
+        exclude = {l for l, r in dbw.items()
+                   if r["status"] in ("known", "ignored")
+                   or (r["status"] == "learning" and r["exposures"] >= thr)}
+        # carried = still-learning words that actually recur this season
+        carried = {l: thr - r["exposures"] for l, r in dbw.items()
+                   if r["status"] == "learning" and r["exposures"] < thr
+                   and l in traj}
+        schedule, stats = seasonm.solve_schedule(
+            traj, n, max_active=args.max_active, threshold=thr,
+            exclude=exclude, carried=carried)
+        print(f"\nCP-SAT schedule: {stats['consolidated']} new words "
+              f"consolidate [{stats['status']}], <= {args.max_active} active")
+        for t in sorted(schedule):
+            print(f"  introduce @ep{t + 1:02d}: {' '.join(schedule[t])}")
+        if args.dry_run:
+            print("\n--dry-run: schedule only, nothing rendered.")
+            return 0
+
+    print(f"\nRendering {n} episodes...")
+    renders = []
+    for i, (ja, en) in enumerate(episodes):
+        stem = re.sub(r"\.ja\..+$", "", os.path.basename(ja))
+        out = os.path.join(args.out_dir or season_dir,
+                           f"watch-{stem}" + os.path.splitext(en)[1])
+        forced = (",".join(schedule.get(i, [])) if schedule is not None else None)
+        print(f"\n=== season episode {i + 1}/{n}: {stem} ===")
+        rc = cmd_process(_season_process_args(args, ja, en, out, forced))
+        if rc:
+            print(f"season: episode {stem} failed (rc={rc}); stopping",
+                  file=sys.stderr)
+            return 1
+        renders.append(out)
+    if args.video_dir:
+        ia = copy_namespace_for_install(args, renders)
+        cmd_install(ia)
+    print(f"\nSeason done: {n} episodes rendered"
+          + (" + installed" if args.video_dir else ""))
+    return 0
+
+
+def copy_namespace_for_install(args, renders):
+    import copy
+    ia = copy.copy(args)
+    ia.renders = renders
+    ia.video = None
+    ia.layers = getattr(args, "layers", None)
+    ia.dry_run = False
+    return ia
+
+
 # ---------------------------------------------------------------- words/stats
 
 def cmd_words(args):
@@ -949,12 +1268,46 @@ def cmd_words(args):
 
 def cmd_mark(args, status):
     conn = dbm.connect(args.db)
+    reset = getattr(args, "reset", False)
     for lemma in args.lemmas:
         if dbm.set_status(conn, lemma, status):
-            print(f"{lemma} -> {status}")
+            if reset:
+                dbm.reset_progress(conn, lemma)
+            print(f"{lemma} -> {status}{'  (progress reset to 0)' if reset else ''}")
         else:
             print(f"{lemma}: not in database", file=sys.stderr)
     conn.commit()
+    return 0
+
+
+def cmd_merge(args):
+    if not os.path.exists(args.source):
+        print(f"source DB not found: {args.source}", file=sys.stderr)
+        return 1
+    if not args.dry_run:
+        dbm.backup(args.db)  # snapshot the canon before we touch it
+    conn = dbm.connect(args.db)
+    stats = dbm.merge_db(conn, args.source, campaign=args.campaign)
+    print(f"Merge {args.source} -> {args.db or dbm.DEFAULT_DB}"
+          f"{'  [DRY RUN]' if args.dry_run else ''}")
+    print(f"  episodes: +{stats['episodes_imported']} imported, "
+          f"{stats['episodes_skipped']} already present (uid-deduped)")
+    print(f"  clock: {stats['clock_before']} -> {stats['clock_after']} "
+          f"(+{stats['block_tokens']} JA tokens)")
+    print(f"  words: +{stats['words_new']} new, {stats['words_touched']} "
+          f"shared updated; +{stats['exposures_added']} exposures total")
+    print(f"  align_cache: +{stats['cache_added']} judgments transferred")
+    for lemma, old, new in stats["shared"]:
+        flag = ""
+        if old < args.learning_threshold <= new:
+            flag = "  *consolidates*"
+        print(f"    {lemma}: {old} -> {new} exposures{flag}")
+    if args.dry_run:
+        conn.rollback()
+        print("  (dry run: nothing written)")
+    else:
+        conn.commit()
+        print("  committed.")
     return 0
 
 
@@ -1031,7 +1384,8 @@ def cmd_stats(args):
     total_repl = conn.execute(
         "SELECT COALESCE(SUM(replacements),0) FROM episodes").fetchone()[0]
     print(f"Words:    {counts.get('learning', 0)} learning, "
-          f"{counts.get('known', 0)} known, {counts.get('ignored', 0)} ignored")
+          f"{counts.get('known', 0)} known, {counts.get('dormant', 0)} dormant, "
+          f"{counts.get('ignored', 0)} ignored")
     print(f"Episodes: {len(list(conn.execute('SELECT id FROM episodes')))} processed, "
           f"{total_repl} total injections")
     if eps:
@@ -1078,6 +1432,10 @@ def main(argv=None):
     pp.add_argument("--season-dir", default=None,
                     help="dir of sibling JA subs (*.ja.*); rest-of-season "
                          "counts break selection ties")
+    pp.add_argument("--force-new", default=None,
+                    help="comma-separated lemmas to introduce this episode "
+                         "(the season planner's schedule); bypasses the proxy "
+                         "selector + load gate. Internal: used by `bll season`.")
     pp.add_argument("--pick", action="store_true",
                     help="interactively choose new words from the candidate "
                          "list before alignment")
@@ -1107,8 +1465,9 @@ def main(argv=None):
                          "(default noun,adj - JA verbs sit awkwardly in EN frames)")
     pp.add_argument("--no-dict", action="store_true",
                     help="disable the JMdict canonical-pair filter")
-    pp.add_argument("--backend", choices=["claude", "ollama"], default="claude",
-                    help="alignment model backend (default claude)")
+    pp.add_argument("--backend", choices=["claude", "ollama"], default="ollama",
+                    help="alignment model backend (default ollama, fully local; "
+                         "pass 'claude' to use the hosted model instead)")
     pp.add_argument("--model", default=None,
                     help="model name (claude model id, or ollama tag like gemma3:12b)")
     pp.add_argument("--ollama-url", default="http://localhost:11434",
@@ -1151,8 +1510,70 @@ def main(argv=None):
                          "the plan sidecar so it stays current.")
     pr.set_defaults(func=cmd_render)
 
+    pi = sub.add_parser("install", help="copy a render's subtitle layers next to "
+                                        "the video(s) so the player auto-loads them")
+    pi.add_argument("renders", nargs="+",
+                    help="adaptive-layer render file(s) (siblings auto-found)")
+    pi.add_argument("--video", default=None,
+                    help="install next to this one video file")
+    pi.add_argument("--video-dir", default=None,
+                    help="match each render to a video here by episode number")
+    pi.add_argument("--layers", default=None,
+                    help="comma-separated subset to install (default: all present "
+                         "- adaptive,plain,kana,answers)")
+    pi.add_argument("--dry-run", action="store_true",
+                    help="show what would be copied, copy nothing")
+    pi.set_defaults(func=cmd_install)
+
+    pse = sub.add_parser("season", help="oracle-planned season render: align the "
+                         "whole season (the oracle), CP-SAT the optimal word "
+                         "schedule, render every episode cache-served")
+    pse.add_argument("season_dir", help="dir of episode JA subs (*.ja.*); EN "
+                     "siblings (*.en.*) found alongside or via --en-dir")
+    pse.add_argument("--en-dir", default=None,
+                     help="dir of EN subs if not alongside the JA files")
+    pse.add_argument("--out-dir", default=None,
+                     help="where to write watch-*.ass renders (default: season dir)")
+    pse.add_argument("--no-oracle", action="store_true",
+                     help="skip the oracle/CP-SAT pre-pass; per-episode greedy")
+    pse.add_argument("--max-active", type=int, default=2,
+                     help="max unconsolidated words on screen at once (the load "
+                          "gate / scheduler capacity; default 2)")
+    pse.add_argument("--learning-threshold", type=int, default=10)
+    pse.add_argument("--min-count", type=int, default=2)
+    pse.add_argument("--min-zipf", type=float, default=3.0)
+    pse.add_argument("--max-per-cue", type=int, default=0)
+    pse.add_argument("--kana-threshold", type=int, default=15)
+    pse.add_argument("--decay-tokens", type=int, default=6000)
+    pse.add_argument("--include-pos", default="noun,adj")
+    pse.add_argument("--romaji", action="store_true",
+                     help="annotate in romaji instead of kana")
+    pse.add_argument("--notes", default=None, help="lemma->note JSON")
+    pse.add_argument("--note-threshold", type=int, default=5)
+    pse.add_argument("--no-dict", action="store_true")
+    pse.add_argument("--backend", choices=["claude", "ollama"], default="ollama",
+                     help="aligner backend for the ORACLE pre-pass (default "
+                          "ollama, local; 'claude' is far faster but hosted)")
+    pse.add_argument("--model", default=None)
+    pse.add_argument("--ollama-url", default="http://localhost:11434")
+    pse.add_argument("--video-dir", default=None,
+                     help="install rendered layers next to videos here (by ep no.)")
+    pse.add_argument("--layers", default="adaptive,answers",
+                     help="layers to install (default adaptive,answers)")
+    pse.add_argument("--dry-run", action="store_true",
+                     help="oracle + schedule only; render nothing")
+    pse.set_defaults(func=cmd_season)
+
+    po = sub.add_parser("overlay", help="overlay original signs/songs/ED from a "
+                                        "reference .ass onto a render's layers")
+    po.add_argument("render", help="adaptive-layer render file (siblings auto-found)")
+    po.add_argument("--reference", required=True,
+                    help="full original .ass carrying signs/songs/ED")
+    po.set_defaults(func=cmd_overlay)
+
     pw = sub.add_parser("words", help="list the word database")
-    pw.add_argument("--status", choices=["all", "learning", "known", "ignored"],
+    pw.add_argument("--status",
+                    choices=["all", "learning", "known", "ignored", "dormant"],
                     default="all")
     pw.set_defaults(func=cmd_words)
 
@@ -1161,6 +1582,34 @@ def main(argv=None):
         pm = sub.add_parser(name, help=f"mark words as {status}")
         pm.add_argument("lemmas", nargs="+")
         pm.set_defaults(func=lambda a, s=status: cmd_mark(a, s))
+
+    pd = sub.add_parser("drop", help="drop words from active learning: frees "
+                                     "their max-active slot and stops forced "
+                                     "re-injection, but - unlike `ignore` - the "
+                                     "word stays eligible for automatic "
+                                     "re-selection when it next surfaces "
+                                     "(`bll learning <word>` also re-activates).")
+    pd.add_argument("lemmas", nargs="+")
+    pd.add_argument("--reset", action="store_true",
+                    help="also zero the word's exposures and clear its "
+                         "consolidation stamps, so it re-drills from scratch "
+                         "(reading/notes return) when re-selected. Without this, "
+                         "a re-picked word resumes its retained progress.")
+    pd.set_defaults(func=lambda a: cmd_mark(a, "dormant"))
+
+    pmg = sub.add_parser("merge", help="merge another campaign's vocabulary DB "
+                                       "into this one (one-way; idempotent across "
+                                       "repeated re-merges of the same campaigns)")
+    pmg.add_argument("source", help="source DB to import knowledge FROM")
+    pmg.add_argument("--campaign", default=None,
+                     help="provenance label to tag the imported episodes with "
+                          "(e.g. 'shared')")
+    pmg.add_argument("--learning-threshold", type=int, default=10,
+                     help="threshold used only to flag words that consolidate "
+                          "as a result of the merge (default 10)")
+    pmg.add_argument("--dry-run", action="store_true",
+                     help="show what the merge would change, write nothing")
+    pmg.set_defaults(func=cmd_merge)
 
     pn = sub.add_parser("note", help="show/set/clear a word's translator note "
                                      "(auto-generated 'romaji = gloss' by default)")
